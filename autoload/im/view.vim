@@ -4,6 +4,8 @@ let s:cache = {
       \ 'last_candidates' : [],
       \ 'last_preedit'    : '',
       \ 'last_hl'         : 0,
+      \ 'last_prefix'     : '',
+      \ 'rime_menu'       : 0,
       \ }
 
 let s:hl = {
@@ -14,6 +16,8 @@ function! im#view#reset_cache() abort"{{{
   let s:cache.last_candidates = []
   let s:cache.last_preedit = ''
   let s:cache.last_hl = 0
+  let s:cache.last_prefix = ''
+  let s:cache.rime_menu = 0
 endfunction"}}}
 
 function! s:put(text) abort"{{{
@@ -33,13 +37,20 @@ function! s:show_candidates(ctx) abort"{{{
   let norm_preedit = substitute(a:ctx.preedit, '\s', '', 'g')
   let changed = (words !=# s:cache.last_candidates)
         \ || (norm_preedit !=# s:cache.last_preedit)
+  let native = has('nvim')
+  let prefix = strpart(getline('.'), state.boundary - 1, max([0, col('.') - state.boundary]))
+  if native
+    let changed = changed || prefix !=# s:cache.last_prefix || !pumvisible()
+          \ || !s:cache.rime_menu
+  endif
+  let s:cache.rime_menu = !empty(a:ctx.candidates)
   if !empty(a:ctx.candidates)
     let result = []
     let i = 1
     for item in a:ctx.candidates
       let comment = empty(item.comment) ? '' : ' ' . item.comment
       call add(result, {
-            \ 'word'  : item.word,
+            \ 'word'  : native ? prefix : item.word,
             \ 'abbr'  : i . ' ' . item.word . comment,
             \ 'menu'  : '[' . a:ctx.preedit . ']',
             \ 'dup'   : 1,
@@ -47,7 +58,12 @@ function! s:show_candidates(ctx) abort"{{{
             \ })
       let i += 1
     endfor
-    if changed
+    if native
+      if changed
+        call complete(state.boundary, result)
+      endif
+      call nvim_select_popupmenu_item(a:ctx.highlighted_candidate_index, v:false, v:false, {})
+    elseif changed
       call complete(state.boundary, result)
       let idx = a:ctx.highlighted_candidate_index
       if idx > 0
@@ -67,11 +83,29 @@ function! s:show_candidates(ctx) abort"{{{
   let s:cache.last_candidates = words
   let s:cache.last_preedit = norm_preedit
   let s:cache.last_hl = a:ctx.highlighted_candidate_index
+  let s:cache.last_prefix = prefix
 endfunction"}}}
+
+function! im#view#selection() abort
+  if !has('nvim') || !s:cache.rime_menu || !pumvisible()
+    return [-1, -1]
+  endif
+  let info = complete_info(['mode', 'selected'])
+  if get(info, 'mode', '') !=# 'eval'
+    return [-1, -1]
+  endif
+  let selected = get(info, 'selected', -1)
+  if selected < 0 || selected >= len(s:cache.last_candidates)
+    return [-1, -1]
+  endif
+  return [s:cache.last_hl, selected]
+endfunction
 
 function! im#view#render(ctx) abort"{{{
   let state = im#state#get()
-  call s:put(a:ctx.preedit)
+  if a:ctx.preedit !=# state.preedit || !has('nvim')
+    call s:put(a:ctx.preedit)
+  endif
   let state.preedit = a:ctx.preedit
   let state.preedit_len = strlen(a:ctx.preedit)
   let state.cursor_pos = a:ctx.cursor_pos
@@ -85,6 +119,7 @@ function! im#view#render(ctx) abort"{{{
 endfunction"}}}
 
 function! s:show_snip_candidates(items) abort"{{{
+  let s:cache.rime_menu = 0
   let state = im#state#get()
   let words = map(copy(a:items), 'v:val.word')
   let show_desc = get(g:, 'im_snip_show_desc', 1)

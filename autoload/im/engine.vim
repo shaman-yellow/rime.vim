@@ -1,6 +1,26 @@
 function! im#engine#key(keycode, mask, ...) abort"{{{
   let state = im#state#get()
 
+  if has('nvim') && a:mask == 0 && index([32, 91, 93, 65362, 65364], a:keycode) >= 0
+        \ && !im#snip#active()
+    let [from, target] = im#view#selection()
+    if from >= 0 && from != target
+      let kc = im#keycode#keycodes()
+      let step = target > from ? 1 : -1
+      let move_key = step > 0 ? kc.Down : kc.Up
+      for i in range(abs(target - from))
+        let moved = im#rime#key(move_key, 0)
+        let from += step
+        if !get(moved, 'composing', 0)
+          return
+        endif
+        if get(moved, 'highlighted_candidate_index', -1) != from
+          call im#view#render(moved)
+          return
+        endif
+      endfor
+    endif
+  endif
   let ctx = im#rime#key(a:keycode, a:mask)
   let fallback = a:0 ? a:1 : im#keysym#decode(a:keycode, a:mask)
 
