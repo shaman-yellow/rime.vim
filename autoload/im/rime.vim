@@ -9,6 +9,7 @@ let s:heartbeat_timer = -1
 let s:plugin_root = fnamemodify(resolve(expand('<sfile>:p')), ':h:h:h')
 
 let s:pending_id = -1
+let s:nvim_rx = ''
 
 function! s:on_line(line) abort"{{{
   if empty(a:line)
@@ -17,15 +18,26 @@ function! s:on_line(line) abort"{{{
   try
     let decoded = json_decode(a:line)
   catch
-    " 解析失败
-    let s:resp_buf   = a:line
-    let s:resp_ready = 1
+    " Ignore malformed messages rather than completing an unrelated request.
     return
   endtry
 
+  if type(decoded) != v:t_dict
+    return
+  endif
+
   " daemon shutdown 广播（其他实例 :IMShutdown 时触发）
   if get(decoded, 'type', '') ==# 'shutdown'
-    call timer_start(0, {-> s:daemon_died()})
+    if has('nvim')
+      call s:nvim_stop_poll()
+      let state = im#state#get()
+      let state.ready = 0
+      call s:conn_close()
+      call s:nvim_log('Backend shutdown requested')
+      redrawstatus
+    else
+      call timer_start(0, {-> s:daemon_died()})
+    endif
     return
   endif
 
@@ -39,18 +51,38 @@ endfunction"}}}
 
 " --- Neovim implementation -------------------------------------------
 
-function! s:on_stdout_nvim(chan_id, data, event) abort"{{{
-  if a:data == ['']
-    call s:daemon_died()
+function! s:on_stdout_nvim(chan_id, data, event) abort
+  if a:chan_id isnot s:chan || empty(a:data)
     return
   endif
-  for line in a:data
+  if a:data == ['']
+    call s:on_chan_exit_nvim(a:chan_id, a:data, a:event)
+    return
+  endif
+  " Neovim channel callbacks may contain partial lines.
+  let s:nvim_rx .= a:data[0]
+  for part in a:data[1:]
+    let line = s:nvim_rx
+    let s:nvim_rx = part
     call s:on_line(line)
+    if a:chan_id isnot s:chan
+      return
+    endif
   endfor
 endfunction"}}}
 
-function! s:on_chan_exit_nvim(chan_id, data, event) abort"{{{
-  let s:chan = v:null
+function! s:on_chan_exit_nvim(chan_id, data, event) abort
+  if a:chan_id isnot s:chan
+    return
+  endif
+  let state = im#state#get()
+  let was_ready = state.ready
+  let state.ready = 0
+  call s:conn_close()
+  if was_ready && state.started
+    call s:nvim_begin()
+  endif
+  redrawstatus
 endfunction"}}}
 
 function! s:conn_open_nvim(addr, transport) abort"{{{
@@ -66,6 +98,7 @@ function! s:conn_open_nvim(addr, transport) abort"{{{
   endtry
   if type(chan) == v:t_number && chan > 0
     let s:chan = chan
+    let s:nvim_rx = ''
     return 1
   endif
   return 0
@@ -73,7 +106,7 @@ endfunction"}}}
 
 function! s:conn_send_nvim(text) abort"{{{
   try
-    return chansend(s:chan, a:text) >= 0
+    return chansend(s:chan, a:text) > 0
   catch /^Vim(return):\|^Vim\%((\a\+)\)\=:E\d\+:/
     return 0
   endtry
@@ -83,12 +116,17 @@ function! s:conn_alive_nvim() abort"{{{
   return s:chan != v:null
 endfunction"}}}
 
-function! s:conn_close_nvim() abort"{{{
+function! s:conn_close_nvim() abort
+  " Invalidate the channel before closing it; stale EOF cannot close its replacement.
+  let chan = s:chan
+  let s:chan = v:null
+  let s:nvim_rx = ''
+  let s:pending_id = -1
+  let s:resp_ready = 0
   try
-    call chanclose(s:chan)
+    call chanclose(chan)
   catch
   endtry
-  let s:chan = v:null
 endfunction"}}}
 
 " --- Vim implementation ------------------------------------------------
@@ -391,8 +429,157 @@ function! s:connect_poll_tick(timer_id) abort"{{{
   let s:connect_timer = timer_start(50, function('s:connect_poll_tick'))
 endfunction"}}}
 
+
+" --- Neovim asynchronous connection and session warmup -----------------
+let s:nvim_phase = 'open'
+let s:nvim_spawned = 0
+let s:nvim_request_start = []
+
+function! s:nvim_log(message) abort
+  try
+    call writefile(['[' . strftime('%Y-%m-%d %H:%M:%S') .
+          \ '] [frontend ' . getpid() . '] ' . a:message], $RIME_LOG, 'a')
+  catch
+    " Diagnostics must not interrupt editing.
+  endtry
+endfunction
+
+function! s:nvim_stop_poll() abort
+  if s:connect_timer != -1
+    call timer_stop(s:connect_timer)
+    let s:connect_timer = -1
+  endif
+endfunction
+
+function! s:nvim_begin() abort
+  if s:connect_timer != -1
+    return 0
+  endif
+  let state = im#state#get()
+  let state.ready = 0
+  let [s:connect_transport, s:connect_addr] = s:endpoint()
+  let s:connect_start = reltime()
+  let s:nvim_phase = 'open'
+  let s:nvim_spawned = 0
+  let s:connect_timer = timer_start(0, function('s:nvim_connect_tick'))
+  redrawstatus
+  return 0
+endfunction
+
+function! s:nvim_retry(delay) abort
+  let s:connect_timer = timer_start(a:delay, function('s:nvim_connect_tick'))
+endfunction
+
+function! s:nvim_request(type) abort
+  let s:next_id += 1
+  let s:pending_id = s:next_id
+  let s:resp_ready = 0
+  let s:resp_buf = ''
+  let s:nvim_request_start = reltime()
+  return s:conn_send(json_encode({'type': a:type,
+        \ 'app': 'nvim', 'id': s:pending_id}) . "\n")
+endfunction
+
+function! s:nvim_failed(reason) abort
+  let s:connect_timer = -1
+  let state = im#state#get()
+  let state.ready = 0
+  call s:conn_close()
+  call s:nvim_log(a:reason)
+  redrawstatus
+endfunction
+
+function! s:nvim_connect_tick(timer) abort
+  if a:timer != s:connect_timer
+    return
+  endif
+  let state = im#state#get()
+  let elapsed = reltimefloat(reltime(s:connect_start)) * 1000
+  if elapsed >= get(g:, 'im_connect_timeout_ms', 30000)
+    call s:nvim_failed('Connection or warmup timed out (' . s:nvim_phase . ')')
+    return
+  endif
+
+  if !s:conn_alive()
+    let s:nvim_phase = 'open'
+    if !s:conn_open(s:connect_addr, s:connect_transport)
+      if !s:nvim_spawned
+        if !executable(g:im_rime_bin)
+          call s:nvim_failed('Backend executable not found: ' . g:im_rime_bin)
+          return
+        endif
+        if s:connect_transport ==# 'unix'
+          silent! call mkdir(fnamemodify(s:connect_addr, ':h'), 'p')
+        endif
+        call s:spawn_daemon(s:connect_addr)
+        let s:nvim_spawned = 1
+      endif
+      call s:nvim_retry(100)
+      return
+    endif
+  endif
+
+  if s:nvim_phase ==# 'open'
+    if !s:nvim_request('ping')
+      call s:conn_close()
+      call s:nvim_retry(100)
+      return
+    endif
+    let s:nvim_phase = 'ping'
+  elseif s:resp_ready
+    let s:resp_ready = 0
+    let s:pending_id = -1
+    try
+      let resp = json_decode(s:resp_buf)
+    catch
+      call s:conn_close()
+      call s:nvim_retry(250)
+      return
+    endtry
+    if !get(resp, 'ok', 0)
+      let s:nvim_phase = 'open'
+      call s:nvim_retry(500)
+      return
+    endif
+    if s:nvim_phase ==# 'ping'
+      if get(resp, 'protocol', 0) != 3
+        call s:nvim_failed('Protocol mismatch: rebuild rime-query (need protocol=3)')
+        return
+      endif
+      if get(resp, 'maintenance', 0)
+        let s:nvim_phase = 'open'
+        call s:nvim_retry(500)
+        return
+      endif
+      if !s:nvim_request('warmup')
+        call s:conn_close()
+        call s:nvim_retry(100)
+        return
+      endif
+      let s:nvim_phase = 'warmup'
+    elseif s:nvim_phase ==# 'warmup'
+      let s:connect_timer = -1
+      let state.ready = 1
+      call s:nvim_log(printf('Session prepared in %.0f ms; warmup %.0f ms',
+            \ elapsed, reltimefloat(reltime(s:nvim_request_start)) * 1000))
+      silent! doautocmd User RimeIMReady
+      redrawstatus
+      return
+    endif
+  endif
+  call s:nvim_retry(50)
+endfunction
+
+
 function! im#rime#start() abort"{{{
   let state = im#state#get()
+  if has('nvim')
+    if state.ready && s:conn_alive()
+      silent! doautocmd User RimeIMReady
+      return 1
+    endif
+    return s:nvim_begin()
+  endif
   let state.ready = 0
   return s:ensure_backend()
 endfunction"}}}
@@ -435,15 +622,21 @@ function! s:roundtrip(request, timeout_ms) abort"{{{
     return v:null
   endif
 
-  let remaining = a:timeout_ms
-  while !s:resp_ready && remaining > 0
+  let sent_at = reltime()
+  let request_chan = s:chan
+  while !s:resp_ready && s:chan is request_chan &&
+        \ reltimefloat(reltime(sent_at)) * 1000 < a:timeout_ms
     sleep 1m
-    let remaining -= 1
   endwhile
 
-  if !s:resp_ready
+  if s:chan isnot request_chan || !s:resp_ready
+    if has('nvim')
+      call s:nvim_log(printf('Request %s failed after %.0f ms',
+            \ get(a:request, 'type', '?'), reltimefloat(reltime(sent_at)) * 1000))
+    endif
     return v:null
   endif
+  let s:pending_id = -1
 
   try
     let resp = json_decode(s:resp_buf)
@@ -468,9 +661,17 @@ function! im#rime#call(request, timeout_ms) abort"{{{
   endif
 
   " 超时无答复, 断开重连（异步），本次请求丢弃
-  call s:conn_close()
-  let state.ready = 0
-  call s:ensure_backend()
+  if has('nvim')
+    if s:connect_timer == -1
+      let state.ready = 0
+      call s:conn_close()
+      call s:nvim_begin()
+    endif
+  else
+    call s:conn_close()
+    let state.ready = 0
+    call s:ensure_backend()
+  endif
   return v:null
 endfunction"}}}
 

@@ -1,3 +1,5 @@
+let s:im_active = 0
+
 function! s:setup_im_autocmd() abort"{{{
   augroup im_augroup
     autocmd!
@@ -59,6 +61,10 @@ function! im#on_ready() abort"{{{
 
   silent! doautocmd User RimeIMEnable
   call im#state#init()
+  if !state.ready
+    return
+  endif
+  let s:im_active = 1
   call s:setup_im_autocmd()
   call im#opt#save()
   call im#opt#use_im()
@@ -84,7 +90,8 @@ function! im#stop() abort"{{{
   if !state.started
     return
   endif
-  if state.ready
+  if state.ready || s:im_active
+    let s:im_active = 0
     call s:clear_im_autocmd()
     call im#disable()
     call im#pair#on_leave()
