@@ -14,6 +14,7 @@
 #include <iostream>
 #include <filesystem>
 #include <chrono>
+#include <ctime>
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
@@ -403,15 +404,28 @@ static json handle_request(Client &c, const json &req) {// {{{
 
     clear_key_notifications(c);
     RimeSessionId sid = ensure_session(c);
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto cpu = std::clock();
     Bool accepted = api->process_key(sid, keycode, mask);
+    const auto processed = Clock::now();
 
     resp["ok"]        = true;
     resp["accepted"]  = (bool)accepted;
     resp["committed"] = fetch_commit(c);
     resp["input"]     = fetch_input(api, sid);
     fill_context(c, resp);
+    const auto rendered = Clock::now();
     finish_inline_ascii(c, resp);
     fill_notifications(c, resp);
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto end = Clock::now();
+    if (Ms(end-start).count() >= 35) {
+      spdlog::info("Slow engine id={} process={:.1f} context={:.1f} total={:.1f} cpu={:.1f} ms",
+                   req.value("id", 0), Ms(processed-start).count(),
+                   Ms(rendered-processed).count(), Ms(end-start).count(),
+                   1000.0 * (std::clock()-cpu) / CLOCKS_PER_SEC);
+    }
     return resp;
   }
 

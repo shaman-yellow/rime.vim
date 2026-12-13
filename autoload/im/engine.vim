@@ -24,6 +24,20 @@ function! im#engine#key(keycode, mask, ...) abort"{{{
   let ctx = im#rime#key(a:keycode, a:mask)
   let fallback = a:0 ? a:1 : im#keysym#decode(a:keycode, a:mask)
 
+  " Never replace a visible composition with an empty transport error.
+  " Leave the existing bytes in place. Never resend a possibly committed key.
+  if has('nvim') && get(ctx, 'transport_failed', 0) && mode() ==# 'i'
+        \ && state.boundary > 0 && state.preedit_len > 0
+        \ && strpart(getline('.'), state.boundary - 1, state.preedit_len) ==# state.preedit
+    call cursor(line('.'), state.boundary + state.preedit_len)
+    call complete(col('.'), [])
+    call im#view#clean_hl()
+    call im#state#reset_frontend()
+    if !empty(fallback)
+      call feedkeys(fallback, 'ni')
+    endif
+    return
+  endif
   call im#state#emit(im#state#sync_notifications(ctx))
 
   let input = get(ctx, 'input', '')

@@ -624,11 +624,20 @@ function! s:roundtrip(request, timeout_ms) abort"{{{
 
   let sent_at = reltime()
   let request_chan = s:chan
+  let is_key = has('nvim') && get(a:request, 'type', '') ==# 'key'
+  let deadline = is_key ? max([a:timeout_ms, min([2500, get(g:, 'im_key_deadline_ms', 1600)])]) : a:timeout_ms
   while !s:resp_ready && s:chan is request_chan &&
-        \ reltimefloat(reltime(sent_at)) * 1000 < a:timeout_ms
+        \ reltimefloat(reltime(sent_at)) * 1000 < deadline
     sleep 1m
   endwhile
 
+  if is_key
+    let elapsed_ms = reltimefloat(reltime(sent_at)) * 1000
+    if elapsed_ms >= 40
+      call s:nvim_log(printf('Slow key id=%d total=%.1f ms reply=%d',
+            \ request.id, elapsed_ms, s:chan is request_chan && s:resp_ready))
+    endif
+  endif
   if s:chan isnot request_chan || !s:resp_ready
     if has('nvim')
       call s:nvim_log(printf('Request %s failed after %.0f ms',
@@ -727,7 +736,9 @@ endfunction"}}}
 function! im#rime#key(keycode, mask) abort"{{{
   let resp = im#rime#call({'type': 'key', 'keycode': a:keycode, 'mask': a:mask}, 800)
   if resp is v:null
-    return s:empty_context()
+    let ctx = s:empty_context()
+    let ctx.transport_failed = 1
+    return ctx
   endif
   return s:parse_context(resp)
 endfunction"}}}
