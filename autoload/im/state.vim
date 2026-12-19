@@ -117,7 +117,8 @@ function! im#state#start_composition() abort"{{{
     call im#replace#sync()
   endif
   let s:state.boundary = col('.')
-  let s:state.vpad = virtcol('.') - 1 - strdisplaywidth(getline('.'))
+  " Inline virtual text affects virtcol(), but must never become literal spaces.
+  let s:state.vpad = s:state.boundary == col('$') ? getcurpos()[3] : 0
   if s:state.vpad > 0
     if im#replace#active()
       call im#replace#pad(s:state.vpad)
